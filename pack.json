@@ -1,0 +1,21 @@
+{
+  "id": "agent2api-wasm-onemin",
+  "name": "1min.AI",
+  "description": "接入 1min.AI：网页登录令牌导入并自动续期，支持流式对话（含推理）、模型目录、积分余额查询与每日访问签到。",
+  "version": "0.1.2",
+  "protocol": 1,
+  "license": "MIT",
+  "providers": [
+    {
+      "id": "onemin",
+      "label": "1min.AI",
+      "order": 230,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "onemin.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/luoaao/agent2api-onemin"
+}
