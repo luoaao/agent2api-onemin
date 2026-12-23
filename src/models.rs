@@ -130,6 +130,10 @@ pub fn refresh(params: &Value) -> Result<Value> {
         if !chat {
             continue;
         }
+        // 只收状态 ACTIVE 的模型：DISABLED 或上游已下架的不进目录（实测 meta/llama-4-scout-instruct 就是 DISABLED，调用 502）
+        if row["status"].as_str().map(str::trim).unwrap_or("").to_ascii_uppercase() != "ACTIVE" {
+            continue;
+        }
         if models
             .iter()
             .any(|model: &Value| model["id"].as_str() == Some(id))
@@ -141,13 +145,18 @@ pub fn refresh(params: &Value) -> Result<Value> {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or(id);
+        let deprecated = row["deprecationDate"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|date| !date.is_empty());
         models.push(json!({
             "id": id,
             "name": name,
             "kind": "chat",
             "supportsToolCall": compat.iter().any(|entry| entry == id),
             "supportsReasoning": true,
-            "supportsImages": false
+            "supportsImages": false,
+            "deprecated": deprecated
         }));
     }
     if models.is_empty() {
