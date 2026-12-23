@@ -13,7 +13,7 @@ const OPENAI_URL: &str = "https://api.1min.ai/openai/v1/chat/completions";
 pub fn forward(mut params: Value) -> Result<()> {
     let record = sdk::account()?;
     let secret = record["secret"].clone();
-    let mut body = sdk::take_body(&mut params).unwrap_or(Value::Null);
+    let body = sdk::take_body(&mut params).unwrap_or(Value::Null);
     drop(params);
     if !body.is_object() {
         return Err(Error::http(400, "请求体必须是 JSON 对象"));
@@ -28,24 +28,97 @@ pub fn forward(mut params: Value) -> Result<()> {
     }
     let api_key = account::api_key(&secret);
     if !api_key.is_empty() {
-        if openai_forward(&api_key, &mut body, &model)?.is_some() {
+        if openai_forward(&api_key, &body, &model)?.is_some() {
             return Ok(());
         }
     }
     web_forward(&secret, &body, &model)
 }
 
-fn openai_forward(api_key: &str, body: &mut Value, _model: &str) -> Result<Option<()>> {
-    if let Some(object) = body.as_object_mut() {
-        object.insert("stream".to_string(), json!(true));
-        let mut options = object
-            .get("stream_options")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        options.insert("include_usage".to_string(), json!(true));
-        object.insert("stream_options".to_string(), Value::Object(options));
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("gpt-5")
+        || lower.starts_with("gpt-6")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+}
+
+const ALLOWED_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "n",
+    "response_format",
+    "reasoning_effort",
+    "store",
+];
+
+/// 1min.AI 的 OpenAI 兼容端点严格校验字段：未知键直接 400（reasoning/thinking/enable_thinking/seed 等），
+/// 也会拒绝不适用模型的 reasoning_effort。这里按白名单清洗请求体，避免透传客户端扩展字段触发 400。
+fn sanitize_openai_body(body: &Value, model: &str) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(object) = body.as_object() {
+        for (key, value) in object {
+            if value.is_null() || !ALLOWED_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
+            match key.as_str() {
+                "reasoning_effort" => {
+                    if !is_openai_reasoning_model(model) {
+                        continue;
+                    }
+                    let level = value.as_str().unwrap_or("");
+                    if !matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh") {
+                        continue;
+                    }
+                }
+                "response_format" => {
+                    let kind = value["type"].as_str().unwrap_or("");
+                    let openai = model.to_ascii_lowercase().starts_with("gpt-");
+                    if kind != "text" && !(kind == "json_object" && openai) {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            out.insert(key.clone(), value.clone());
+        }
     }
+    let has_tools = out
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if !has_tools {
+        out.remove("tools");
+        out.remove("tool_choice");
+        out.remove("parallel_tool_calls");
+    }
+    if out.contains_key("max_tokens") && out.contains_key("max_completion_tokens") {
+        out.remove("max_tokens");
+    }
+    out.insert("stream".to_string(), json!(true));
+    let mut options = out
+        .get("stream_options")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    options.insert("include_usage".to_string(), json!(true));
+    out.insert("stream_options".to_string(), Value::Object(options));
+    Value::Object(out)
+}
+
+fn openai_forward(api_key: &str, body: &Value, model: &str) -> Result<Option<()>> {
+    let request = sanitize_openai_body(body, model);
     let response = http::open_timeout(
         "POST",
         OPENAI_URL,
@@ -54,7 +127,7 @@ fn openai_forward(api_key: &str, body: &mut Value, _model: &str) -> Result<Optio
             "Content-Type": "application/json",
             "Accept": "text/event-stream"
         }),
-        Some(body),
+        Some(&request),
         300_000,
     )?;
     if !(200..300).contains(&response.status) {
