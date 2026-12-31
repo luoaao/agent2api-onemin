@@ -28,7 +28,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     }
     let api_key = account::api_key(&secret);
     if !api_key.is_empty() {
-        if openai_forward(&api_key, &body, &model)?.is_some() {
+        if openai_forward(&secret, &body, &model)?.is_some() {
             return Ok(());
         }
     }
@@ -80,7 +80,9 @@ fn sanitize_openai_body(body: &Value, model: &str) -> Value {
                         continue;
                     }
                     let level = value.as_str().unwrap_or("");
-                    if !matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh") {
+                    // 实测 2026-12-31：minimal 在 gpt-5.5 / gpt-6.1 上游返回 400 provider rejected，
+                    // low/medium/high/xhigh 均 200。
+                    if !matches!(level, "low" | "medium" | "high" | "xhigh") {
                         continue;
                     }
                 }
@@ -484,22 +486,68 @@ fn enforce_limits(out: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn openai_forward(api_key: &str, body: &Value, model: &str) -> Result<Option<()>> {
-    let request = sanitize_openai_body(body, model);
-    let response = http::open_timeout(
-        "POST",
-        OPENAI_URL,
-        json!({
-            "Authorization": format!("Bearer {api_key}"),
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream"
-        }),
-        Some(&request),
-        300_000,
-    )?;
-    if !(200..300).contains(&response.status) {
-        let status = response.status;
-        let bytes = response.bytes(1024 * 1024)?;
+fn err_field<'a>(payload: &'a Value, key: &str) -> &'a str {
+    payload["error"][key].as_str().unwrap_or("")
+}
+
+fn is_api_key_rejected(status: u16, payload: &Value) -> bool {
+    if status != 401 && status != 403 {
+        return false;
+    }
+    let text = err_field(payload, "message").to_ascii_lowercase();
+    let code = err_field(payload, "code");
+    code == "invalid_api_key"
+        || code == "missing_api_key"
+        || text.contains("invalid or inactive api key")
+        || text.contains("invalid api key")
+}
+
+fn should_drop_tool_choice(status: u16, payload: &Value, request: &Value) -> bool {
+    status == 400
+        && request.get("tool_choice").is_some_and(|v| !v.is_null())
+        && (err_field(payload, "param") == "tool_choice"
+            || err_field(payload, "message").to_ascii_lowercase().contains("tool_choice"))
+}
+
+fn should_drop_reasoning(status: u16, payload: &Value, request: &Value) -> bool {
+    status == 400
+        && request.get("reasoning_effort").is_some_and(|v| !v.is_null())
+        && (err_field(payload, "param") == "reasoning_effort"
+            || {
+                let msg = err_field(payload, "message").to_ascii_lowercase();
+                msg.contains("reasoning_effort")
+                    || msg.contains("provider rejected these request parameters")
+            })
+}
+
+fn openai_forward(secret: &Value, body: &Value, model: &str) -> Result<Option<()>> {
+    let mut api_key = account::api_key(secret);
+    if api_key.is_empty() {
+        return Ok(None);
+    }
+    let mut request = sanitize_openai_body(body, model);
+    let mut dropped_tool_choice = false;
+    let mut dropped_reasoning = false;
+    let mut rotated_key = false;
+
+    // 流尚未开始前若上游拒绝 tool_choice / reasoning_effort / API Key，做有界降级重试（最多 3 次额外请求）。
+    let response = loop {
+        let resp = http::open_timeout(
+            "POST",
+            OPENAI_URL,
+            json!({
+                "Authorization": format!("Bearer {api_key}"),
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream"
+            }),
+            Some(&request),
+            300_000,
+        )?;
+        if (200..300).contains(&resp.status) {
+            break resp;
+        }
+        let status = resp.status;
+        let bytes = resp.bytes(1024 * 1024)?;
         let payload: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!({ "message": String::from_utf8_lossy(&bytes).to_string() }));
         let code = payload["error"]["code"].as_str().unwrap_or("");
@@ -510,8 +558,48 @@ fn openai_forward(api_key: &str, body: &Value, model: &str) -> Result<Option<()>
         if status == 404 && (code == "model_not_found" || text.contains("model not found")) {
             return Ok(None);
         }
+        // 部分模型（如 qwen3.7/3.8-flash、glm-5.3-flash）不支持 tool_choice="required" 或指定函数（400）。
+        // 去掉强制 tool_choice 保留 tools（退化为 auto），避免直接失败。
+        if !dropped_tool_choice && should_drop_tool_choice(status, &payload, &request) {
+            if let Some(map) = request.as_object_mut() {
+                map.remove("tool_choice");
+            }
+            dropped_tool_choice = true;
+            continue;
+        }
+        // 某些模型经上游 provider 转发时拒绝 reasoning_effort（400 provider rejected），去掉后重试。
+        if !dropped_reasoning && should_drop_reasoning(status, &payload, &request) {
+            if let Some(map) = request.as_object_mut() {
+                map.remove("reasoning_effort");
+            }
+            dropped_reasoning = true;
+            continue;
+        }
+        // API Key 失效（401/403）不是网页 JWT 失效：自动换 ACTIVE API Key 重试一次；
+        // 仍失败时无 tools 回退网页通道，有 tools 返回 API Key 专用错误，不误报 token_expired 踢掉账号。
+        if !rotated_key && is_api_key_rejected(status, &payload) {
+            rotated_key = true;
+            if let Ok(next_key) = account::refresh_api_key_after_reject(&api_key) {
+                if !next_key.is_empty() && next_key != api_key {
+                    api_key = next_key;
+                    continue;
+                }
+            }
+            let has_tools = request
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty());
+            if !has_tools {
+                return Ok(None);
+            }
+            return Err(Error::http(
+                503,
+                "1min.AI API Key 已失效且自动更换失败，请稍后重试或在平台重新创建 API Key",
+            )
+            .with_code("onemin_api_key_unavailable"));
+        }
         return Err(errors::http_error(status, &payload));
-    }
+    };
     let mut started = false;
     let mut finished = false;
     let result: Result<()> = (|| {
@@ -846,4 +934,50 @@ fn stream_web(mut response: http::Response, model: &str) -> Result<()> {
     )?;
     sdk::stream_bytes(b"data: [DONE]\n\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_minimal_reasoning_effort_but_keeps_supported_levels() {
+        let body = json!({
+            "model": "gpt-6.1-sol",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "minimal"
+        });
+        assert!(sanitize_openai_body(&body, "gpt-6.1-sol").get("reasoning_effort").is_none());
+        for lv in ["low", "medium", "high", "xhigh"] {
+            let mut b = body.clone();
+            b["reasoning_effort"] = json!(lv);
+            assert_eq!(sanitize_openai_body(&b, "gpt-6.1-sol")["reasoning_effort"], lv);
+        }
+    }
+
+    #[test]
+    fn detects_tool_choice_rejection_only_when_present() {
+        let req = json!({"model":"glm-5.3-flash","tool_choice":"required","tools":[{"type":"function"}]});
+        let err = json!({"error":{"message":"This tool_choice is not supported for this model.","param":"tool_choice","code":"invalid_request_error"}});
+        assert!(should_drop_tool_choice(400, &err, &req));
+        let no_tc = json!({"model":"glm-5.3-flash","tools":[{"type":"function"}]});
+        assert!(!should_drop_tool_choice(400, &err, &no_tc));
+        assert!(!should_drop_tool_choice(500, &err, &req));
+    }
+
+    #[test]
+    fn detects_provider_rejected_reasoning_effort() {
+        let req = json!({"model":"gpt-5.5","reasoning_effort":"low"});
+        let err = json!({"error":{"message":"The provider rejected these request parameters.","type":"invalid_request_error","code":"invalid_request_error"}});
+        assert!(should_drop_reasoning(400, &err, &req));
+        assert!(!should_drop_reasoning(401, &err, &req));
+    }
+
+    #[test]
+    fn api_key_rejection_not_confused_with_other_401() {
+        let api_err = json!({"error":{"message":"Invalid or inactive API key.","type":"authentication_error","code":"missing_api_key"}});
+        assert!(is_api_key_rejected(401, &api_err));
+        let jwt_err = json!({"error":{"message":"Invalid authentication token"}});
+        assert!(!is_api_key_rejected(401, &jwt_err));
+    }
 }

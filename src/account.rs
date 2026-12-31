@@ -139,27 +139,59 @@ fn call_refresh(token: &str) -> Result<(Value, String)> {
     Ok((user, fresh))
 }
 
-fn ensure_api_key(team: &str, token: &str) -> Result<String> {
+fn create_api_key(team: &str, token: &str) -> Result<String> {
     let client = Client::new(token.to_string());
-    let payload = client.get_json(&format!("/api/teams/{team}/keys"), "读取 API Key")?;
-    if let Some(key) = payload["apiKeyList"]
-        .as_array()
-        .and_then(|list| {
-            list.iter()
-                .find(|item| item["status"].as_str() == Some("ACTIVE"))
-                .or_else(|| list.first())
-        })
-        .and_then(|item| item["key"].as_str())
-        .filter(|key| !key.is_empty())
-    {
-        return Ok(key.to_string());
-    }
     let created = client.post_json(&format!("/api/teams/{team}/keys"), &json!({}), "创建 API Key")?;
     created["apiKey"]["key"]
         .as_str()
         .filter(|key| !key.is_empty())
         .map(str::to_string)
         .ok_or_else(|| Error::http(502, "1min.AI 创建 API Key 响应缺少 key"))
+}
+
+fn ensure_api_key(team: &str, token: &str) -> Result<String> {
+    let client = Client::new(token.to_string());
+    let payload = client.get_json(&format!("/api/teams/{team}/keys"), "读取 API Key")?;
+    if let Some(key) = payload["apiKeyList"]
+        .as_array()
+        .and_then(|list| {
+            // 只复用 ACTIVE 状态的 Key；拿到 INACTIVE Key 会触发上游 401 invalid api key。
+            list.iter()
+                .find(|item| item["status"].as_str() == Some("ACTIVE"))
+        })
+        .and_then(|item| item["key"].as_str())
+        .filter(|key| !key.is_empty())
+    {
+        return Ok(key.to_string());
+    }
+    create_api_key(team, token)
+}
+
+/// OpenAI 兼容通道报告 API Key 失效时：在账号锁内换一把 ACTIVE Key 并 CAS 写回 secret。
+/// 若并发请求已换过新 Key（与 rejected_key 不同），直接复用新 Key，不重复建 Key。
+pub fn refresh_api_key_after_reject(rejected_key: &str) -> Result<String> {
+    let lock = sdk::AccountLock::acquire()?;
+    let secret = sdk::account()?["secret"].clone();
+    let existing = api_key(&secret);
+    if !existing.is_empty() && existing != rejected_key {
+        drop(lock);
+        return Ok(existing);
+    }
+    let team = team(&secret)?;
+    let token = token(&secret)?;
+    let mut key = ensure_api_key(&team, &token)?;
+    if key == rejected_key {
+        // 列表里仍标 ACTIVE 但上游已拒绝（如后端缓存未同步），强制新建一把。
+        key = create_api_key(&team, &token)?;
+    }
+    let mut next = secret.clone();
+    next["apiKey"] = json!(key);
+    let _ = sdk::host(
+        "account.update",
+        json!({ "expect": secret, "secret": next, "public": view(&next) }),
+    )?;
+    drop(lock);
+    Ok(key)
 }
 
 pub fn view(secret: &Value) -> Value {
